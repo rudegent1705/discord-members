@@ -1,0 +1,21 @@
+{
+  "name": "discord-join-notifier",
+  "version": "1.0.0",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "start": "node src/index.js",
+    "dev": "node --watch src/index.js"
+  },
+  "dependencies": {
+    "@shyzg/discord.js-selfbot": "latest",
+    "code": "^5.2.4",
+    "dotenv": "^16.4.7",
+    "express": "^4.21.2",
+    "qr": "^0.7.2",
+    "qrcode": "^1.5.4",
+    "socket.io": "^4.8.1",
+    "winston": "^3.17.0",
+    "zod": "^3.24.2"
+  }
+}

@@ -1,0 +1,18 @@
+{
+  "accounts": [
+    {
+      "enabled": true,
+      "notifyTargetId": "1581421090834489486",
+      "notifyType": "channel",
+      "monitoredGuildIds": [],
+      "fromEnv": false,
+      "id": "70f49e9d-560c-4bed-97aa-846be3e4238d",
+      "label": "main account",
+      "method": "token",
+      "createdAt": 1796977392571,
+      "token": "MTU3OTc5OTYxNDczODE0MTE5NA.GhdO5H.O9h0A21zK0hTbKv0hJkyvN1jFLnfG6qXF0ATk4"
+    }
+  ],
+  "joins": [],
+  "nextJoinId": 1
+}

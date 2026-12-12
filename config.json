@@ -1,0 +1,6 @@
+{
+  "ownerId": "1581421090834489486",
+  "pollIntervalMs": 90000,
+  "maxRecentJoins": 200,
+  "dedupeWindowMs": 30000
+}
