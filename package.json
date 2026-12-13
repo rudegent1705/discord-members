@@ -11,6 +11,7 @@
   },
   "dependencies": {
     "@shyzg/discord.js-selfbot": "latest",
+    "cookie-session": "^2.1.0",
     "dotenv": "^16.4.7",
     "express": "^4.21.2",
     "qrcode": "^1.5.4",
