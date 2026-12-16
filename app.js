@@ -1,4 +1,4 @@
-// app.js — Selfbot Nexus — PostgreSQL (Render) persistence + self-ping + full dashboard
+// app.js — Selfbot Nexus — PostgreSQL + web panel + auto-join + guild-join DM + new-member DM
 import 'dotenv/config';
 import express from 'express';
 import cookieSession from 'cookie-session';
@@ -40,7 +40,7 @@ const pool = new Pool({
   ssl: /render\.com/i.test(DATABASE_URL) ? { rejectUnauthorized: false } : false,
 });
 
-let store = { accounts: [], joins: [] };
+let store = { accounts: [], joins: [], autoJoinInvites: [] };
 
 async function initDb() {
   await pool.query(`
@@ -51,6 +51,7 @@ async function initDb() {
       enabled BOOLEAN DEFAULT true,
       notify_target_id TEXT DEFAULT '',
       notify_type TEXT DEFAULT 'auto',
+      notify_on_guild_join BOOLEAN DEFAULT true,
       monitored_guild_ids JSONB DEFAULT '[]',
       from_env BOOLEAN DEFAULT false,
       token TEXT,
@@ -63,6 +64,8 @@ async function initDb() {
       created_at BIGINT
     );
   `);
+  // migration for older tables
+  await pool.query(`ALTER TABLE accounts ADD COLUMN IF NOT EXISTS notify_on_guild_join BOOLEAN DEFAULT true;`);
   await pool.query(`
     CREATE TABLE IF NOT EXISTS joins (
       id SERIAL PRIMARY KEY,
@@ -78,15 +81,23 @@ async function initDb() {
     );
   `);
   await pool.query(`CREATE INDEX IF NOT EXISTS idx_joins_joined_at ON joins(joined_at DESC);`);
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS settings (
+      key TEXT PRIMARY KEY,
+      value JSONB
+    );
+  `);
   log.info('✅ PostgreSQL tables ready');
 }
 
 async function loadStore() {
   const accRes = await pool.query('SELECT * FROM accounts ORDER BY created_at');
   const joinRes = await pool.query('SELECT * FROM joins ORDER BY joined_at DESC LIMIT 5000');
+  const setRes = await pool.query(`SELECT value FROM settings WHERE key = 'autoJoinInvites'`);
   store.accounts = accRes.rows.map(rowToAccount);
   store.joins = joinRes.rows.map(rowToJoin);
-  log.info(`Loaded ${store.accounts.length} accounts, ${store.joins.length} joins from PostgreSQL`);
+  store.autoJoinInvites = Array.isArray(setRes.rows[0]?.value) ? setRes.rows[0].value : [];
+  log.info(`Loaded ${store.accounts.length} accounts, ${store.joins.length} joins, ${store.autoJoinInvites.length} auto-join invites`);
 }
 
 function rowToAccount(r) {
@@ -94,6 +105,7 @@ function rowToAccount(r) {
     _id: r.id, label: r.label, method: r.method, enabled: r.enabled,
     notifyTargetId: r.notify_target_id || '',
     notifyType: r.notify_type || 'auto',
+    notifyOnGuildJoin: r.notify_on_guild_join !== false,
     monitoredGuildIds: Array.isArray(r.monitored_guild_ids) ? r.monitored_guild_ids : [],
     fromEnv: r.from_env || false,
     token: r.token, email: r.email, password: r.password, totpSecret: r.totp_secret,
@@ -116,12 +128,12 @@ function rowToJoin(r) {
 async function insertAccount(account) {
   await pool.query(`
     INSERT INTO accounts (id, label, method, enabled, notify_target_id, notify_type,
-      monitored_guild_ids, from_env, token, email, password, totp_secret,
+      notify_on_guild_join, monitored_guild_ids, from_env, token, email, password, totp_secret,
       passkey_credential_id, passkey_private_key, passkey_user_handle, created_at)
-    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
+    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
   `, [
     account._id, account.label, account.method, account.enabled,
-    account.notifyTargetId, account.notifyType,
+    account.notifyTargetId, account.notifyType, account.notifyOnGuildJoin !== false,
     JSON.stringify(account.monitoredGuildIds || []), account.fromEnv || false,
     account.token, account.email, account.password, account.totpSecret,
     account.passkeyCredentialId, account.passkeyPrivateKey, account.passkeyUserHandle,
@@ -132,11 +144,11 @@ async function insertAccount(account) {
 async function updateAccount(account) {
   await pool.query(`
     UPDATE accounts SET label=$2, method=$3, enabled=$4, notify_target_id=$5, notify_type=$6,
-      monitored_guild_ids=$7, token=$8, email=$9, password=$10, totp_secret=$11
+      notify_on_guild_join=$7, monitored_guild_ids=$8, token=$9, email=$10, password=$11, totp_secret=$12
     WHERE id=$1
   `, [
     account._id, account.label, account.method, account.enabled,
-    account.notifyTargetId, account.notifyType,
+    account.notifyTargetId, account.notifyType, account.notifyOnGuildJoin !== false,
     JSON.stringify(account.monitoredGuildIds || []),
     account.token, account.email, account.password, account.totpSecret,
   ]);
@@ -163,6 +175,14 @@ async function clearJoins() {
   store.joins = [];
 }
 
+async function saveAutoJoinInvites(list) {
+  await pool.query(`
+    INSERT INTO settings (key, value) VALUES ('autoJoinInvites', $1)
+    ON CONFLICT (key) DO UPDATE SET value = $1
+  `, [JSON.stringify(list)]);
+  store.autoJoinInvites = list;
+}
+
 // ---------- discord library ----------
 let lib, ClientClass;
 try {
@@ -179,33 +199,98 @@ const clients = new Map();
 async function sendNotification(account, client, guild, user, joinedAt, isTest = false) {
   const target = account.notifyTargetId?.trim();
   if (!target) throw new Error('no destination configured');
+  if (!client.user) throw new Error('account is still connecting — wait for "ready" status');
+
   const content =
     `${isTest ? '🧪 **TEST** ' : ''}🆕 **New member** in **${guild.name}**\n` +
     `👤 **${user.tag}** (\`${user.id}\`)\n📅 ${new Date(joinedAt).toISOString()}\n` +
     `🔑 Account: \`${account.label}\``;
+
   const type = (account.notifyType || 'auto').toLowerCase();
+
   if (type === 'webhook' || /^https?:\/\//i.test(target)) {
     const res = await fetch(target, {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ content, username: 'Join Notifier' }),
     });
     if (!res.ok) throw new Error(`webhook HTTP ${res.status}`);
     return;
   }
+
+  log.info(`[notify] account=${account.label} ready=${!!client.user} target=${target} guilds=${client.guilds.cache.size}`);
+
   if (type === 'channel' || type === 'auto') {
-    try {
-      const ch = client.channels.cache.get(target)
-        || (client.channels.fetch ? await client.channels.fetch(target).catch(() => null) : null);
-      if (ch?.send) { await ch.send(content); return; }
-    } catch {}
+    let ch = client.channels.cache.get(target);
+    if (!ch && client.channels.fetch) {
+      try { ch = await client.channels.fetch(target, { force: true }); }
+      catch (err) { log.warn(`[notify] channels.fetch(${target}) failed: ${err.message}`); }
+    }
+    if (!ch) {
+      for (const g of client.guilds.cache.values()) {
+        const fromGuild = g.channels?.cache?.get(target);
+        if (fromGuild) { ch = fromGuild; break; }
+        if (g.channels?.fetch) {
+          try {
+            const fetched = await g.channels.fetch(target);
+            if (fetched) { ch = fetched; break; }
+          } catch {}
+        }
+      }
+    }
+    if (ch?.send) { await ch.send(content); return; }
   }
+
   if (type === 'user' || type === 'auto') {
-    try {
+    if (client.users.fetch) {
+      try {
+        const u = await client.users.fetch(target);
+        if (u) { await u.send(content); return; }
+      } catch (err) {
+        log.warn(`[notify] users.fetch(${target}) failed: ${err.message}`);
+      }
+    }
+  }
+
+  throw new Error(
+    `could not resolve destination (type=${type}, target=${target}) — ` +
+    `verify the ID belongs to a guild this account is in and that the account is "ready"`
+  );
+}
+
+async function sendGuildJoinNotification(account, client, guild) {
+  const target = account.notifyTargetId?.trim();
+  if (!target) return;
+  if (!client.user) return;
+
+  const content =
+    `✅ **Selfbot joined a new server**\n` +
+    `🏠 **${guild.name}** (\`${guild.id}\`)\n` +
+    `👥 Members: ${guild.memberCount}\n` +
+    `🔔 New member joins in this server will now be monitored\n` +
+    `🔑 Account: \`${account.label}\``;
+
+  const type = (account.notifyType || 'auto').toLowerCase();
+  try {
+    if (type === 'webhook' || /^https?:\/\//i.test(target)) {
+      await fetch(target, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ content, username: 'Join Notifier' }),
+      });
+      return;
+    }
+    if (type === 'channel' || type === 'auto') {
+      const ch = client.channels.cache.get(target)
+        || (client.channels.fetch ? await client.channels.fetch(target, { force: true }).catch(() => null) : null);
+      if (ch?.send) { await ch.send(content); return; }
+    }
+    if (type === 'user' || type === 'auto') {
       const u = client.users.fetch ? await client.users.fetch(target).catch(() => null) : null;
       if (u) { await u.send(content); return; }
-    } catch {}
+    }
+  } catch (e) {
+    log.warn(`[${account.label}] guild-join notify failed: ${e.message}`);
   }
-  throw new Error(`could not resolve destination (type=${type})`);
 }
 
 // ---------- client factory ----------
@@ -236,11 +321,8 @@ function createClient(account) {
       user_id: user.id, user_tag: user.tag,
       joined_at: Date.now(), source, notified: false,
     };
-    try {
-      row.id = await insertJoin(row);
-    } catch (e) {
-      log.error(`join DB insert failed: ${e.message}`);
-    }
+    try { row.id = await insertJoin(row); }
+    catch (e) { log.error(`join DB insert failed: ${e.message}`); }
     store.joins.unshift(row);
     if (store.joins.length > 5000) store.joins = store.joins.slice(0, 5000);
     log.info(`[${acc.label}] JOIN ${user.tag} (${user.id}) -> ${guild.name} [${source}]`);
@@ -279,17 +361,49 @@ function createClient(account) {
   client.on('ready', async () => {
     log.info(`[${account.label}] logged in as ${client.user.tag}`);
     io.emit('accountStatus', { id: accountId, status: 'ready', tag: client.user.tag, guildCount: client.guilds.cache.size });
+
+    // subscribe to all guilds (needed for >250 members)
     try {
       if (typeof client.guilds.subscribe === 'function') await client.guilds.subscribe(client.guilds.cache);
     } catch (e) { log.warn(`[${account.label}] subscribe failed: ${e.message}`); }
+    for (const g of client.guilds.cache.values()) {
+      try { if (typeof g.subscribe === 'function') await g.subscribe(); } catch {}
+    }
+
     emitGuilds();
     try { client.user.setStatus('online'); } catch {}
+
+    // auto-join invites (global list)
+    for (const rawCode of store.autoJoinInvites) {
+      const code = extractInviteCode(rawCode);
+      if (!code) continue;
+      try {
+        if (typeof client.acceptInvite === 'function') {
+          await client.acceptInvite(code, { bypassOnboarding: true, bypassVerify: true });
+        } else if (typeof client.fetchInvite === 'function') {
+          const inv = await client.fetchInvite(code);
+          await inv.acceptInvite(true);
+        } else {
+          log.warn(`[${account.label}] library has no acceptInvite method`);
+          break;
+        }
+        log.info(`[${account.label}] auto-joined invite ${code}`);
+      } catch (e) {
+        log.warn(`[${account.label}] auto-join ${code} failed: ${e.message}`);
+      }
+    }
   });
 
+  // guildCreate: notify owner + subscribe + monitor
   client.on('guildCreate', async (g) => {
     log.info(`[${account.label}] joined guild: ${g.name} (${g.id})`);
     try { if (typeof g.subscribe === 'function') await g.subscribe(); } catch {}
     emitGuilds();
+
+    const acc = getAccount();
+    if (acc && acc.notifyOnGuildJoin !== false) {
+      await sendGuildJoinNotification(acc, client, g).catch(() => {});
+    }
   });
 
   client.on('error', (e) => {
@@ -366,10 +480,8 @@ const sessionMw = cookieSession({
 });
 app.use(sessionMw);
 
-// ---------- /healthz ----------
 app.get('/healthz', (_req, res) => res.json({ ok: true, ts: Date.now() }));
 
-// ---------- login page ----------
 app.get('/login', (_req, res) => {
   res.type('html').send(`<!DOCTYPE html><html><head><meta charset="utf-8"><title>Nexus Login</title>
 <style>body{background:radial-gradient(1200px 600px at 10% -10%,#0a1a3a,#05070d);color:#c9e6ff;font-family:ui-monospace,monospace;display:flex;align-items:center;justify-content:center;height:100vh;margin:0}
@@ -462,6 +574,8 @@ button.small{padding:.28rem .55rem;font-size:.75rem}
 .toast.err{border-left:3px solid var(--err)}
 .toast.info{border-left:3px solid var(--accent)}
 @keyframes slideIn{from{opacity:0;transform:translateX(40px)}to{opacity:1;transform:none}}
+.invite-tag{display:inline-flex;align-items:center;gap:.4rem;background:#081020;border:1px solid #0ff3;border-radius:6px;padding:.25rem .5rem;margin:.15rem;font-size:.8rem}
+.invite-tag button{background:none;border:none;color:var(--err);cursor:pointer;font-size:1rem;padding:0;line-height:1}
 </style></head><body>
 
 <div id="toasts"></div>
@@ -477,6 +591,7 @@ button.small{padding:.28rem .55rem;font-size:.75rem}
     <div class="stat"><div class="lbl">Online</div><div class="num" id="statOnline">0</div></div>
     <div class="stat"><div class="lbl">Total joins</div><div class="num" id="statJoins">0</div></div>
     <div class="stat"><div class="lbl">Monitored guilds</div><div class="num" id="statGuilds">0</div></div>
+    <div class="stat"><div class="lbl">Auto-join invites</div><div class="num" id="statInvites">0</div></div>
   </div>
 </section>
 
@@ -523,15 +638,25 @@ button.small{padding:.28rem .55rem;font-size:.75rem}
 </section>
 
 <section>
-  <h2>🚪 Join a guild (from panel)</h2>
+  <h2>🚪 Join a guild (one-time)</h2>
   <div class="row">
     <label>Account</label>
     <select id="joinAccountSelect"></select>
     <label>Invite code or URL</label>
     <input id="joinInvite" placeholder="https://discord.gg/xxxx or just the code" style="width:320px">
-    <button id="joinBtn">Join guild</button>
+    <button id="joinBtn">Join now</button>
   </div>
   <p class="muted">Uses <code>acceptInvite</code>. HCaptcha or onboarding can still block the join.</p>
+</section>
+
+<section>
+  <h2>🔗 Auto-join invites</h2>
+  <p class="muted">Every account tries to join all these invites when it becomes ready. Already-joined servers are skipped automatically.</p>
+  <div class="row">
+    <input id="autoJoinInput" placeholder="https://discord.gg/xxxx or just the code" style="width:420px">
+    <button id="autoJoinAddBtn">Add invite</button>
+  </div>
+  <div id="autoJoinList" style="margin-top:.6rem"></div>
 </section>
 
 <section>
@@ -555,7 +680,7 @@ button.small{padding:.28rem .55rem;font-size:.75rem}
 <script>
 var socket = io({ transports: ['websocket', 'polling'] });
 var $ = function (id) { return document.getElementById(id); };
-var accounts = [], joins = [], joinsTotal = 0, selectedAccountId = null;
+var accounts = [], joins = [], joinsTotal = 0, autoJoinInvites = [], selectedAccountId = null;
 
 function esc(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, function(c){return ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[c];}); }
 
@@ -619,6 +744,7 @@ function updateStats() {
   var guilds = {};
   accounts.forEach(function(a){ (a.guilds||[]).forEach(function(g){ guilds[g.id]=1; }); });
   $('statGuilds').textContent = Object.keys(guilds).length;
+  $('statInvites').textContent = autoJoinInvites.length;
 }
 
 function renderSettings() {
@@ -640,6 +766,7 @@ function renderSettings() {
   panel.innerHTML = '<div class="settings-panel">' +
     '<h3>⚙️ Settings — <strong>' + esc(a.label) + '</strong></h3>' +
     '<div class="row"><label>Enabled</label><input type="checkbox" id="s-enabled"' + (a.enabled ? ' checked' : '') + '></div>' +
+    '<div class="row"><label>Notify on guild join</label><input type="checkbox" id="s-notifyOnGuildJoin"' + (a.notifyOnGuildJoin !== false ? ' checked' : '') + '> <small class="muted">(DM when this account joins a new server)</small></div>' +
     '<h3>📬 Notification destination</h3>' +
     '<div class="row"><label>Type</label><select id="s-notifyType">' +
       '<option value="auto"' + (a.notifyType==='auto'?' selected':'') + '>auto</option>' +
@@ -647,7 +774,8 @@ function renderSettings() {
       '<option value="user"' + (a.notifyType==='user'?' selected':'') + '>DM</option>' +
       '<option value="webhook"' + (a.notifyType==='webhook'?' selected':'') + '>webhook</option>' +
     '</select></div>' +
-    '<div class="row"><label>Target</label><input id="s-notifyTargetId" value="' + esc(a.notifyTargetId||'') + '" placeholder="channel/user ID or webhook URL" style="width:440px"><button class="secondary small" id="s-test">Send test</button></div>' +
+    '<div class="row"><label>Target</label><input id="s-notifyTargetId" value="' + esc(a.notifyTargetId||'') + '" placeholder="user ID (for DM), channel ID, or webhook URL" style="width:440px"><button class="secondary small" id="s-test">Send test</button></div>' +
+    '<p class="muted">For DM notifications: set Type = <strong>user</strong>, Target = <strong>your Discord user ID</strong>.</p>' +
     '<h3>👁 Monitored guilds</h3>' +
     '<p class="muted">' + (monitorAll ? 'Monitoring <strong>all guilds</strong>.' : 'Monitoring <strong>' + a.monitoredGuildIds.length + '</strong> guild(s).') + '</p>' +
     '<button class="secondary small" id="s-monitorAll">Check all</button>' +
@@ -665,6 +793,7 @@ function renderSettings() {
 
 function saveSettings(a) {
   var enabled = $('s-enabled').checked;
+  var notifyOnGuildJoin = $('s-notifyOnGuildJoin').checked;
   var notifyTargetId = $('s-notifyTargetId').value.trim();
   var notifyType = $('s-notifyType').value;
   var cbs = document.querySelectorAll('input[data-guild-id]');
@@ -674,7 +803,7 @@ function saveSettings(a) {
   var monitoredGuildIds = allChecked ? [] : checkedIds;
   fetch('/api/accounts/' + a.id, {
     method: 'PATCH', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ enabled: enabled, notifyTargetId: notifyTargetId, notifyType: notifyType, monitoredGuildIds: monitoredGuildIds }),
+    body: JSON.stringify({ enabled: enabled, notifyOnGuildJoin: notifyOnGuildJoin, notifyTargetId: notifyTargetId, notifyType: notifyType, monitoredGuildIds: monitoredGuildIds }),
   }).then(function (r) {
     return r.ok ? r.json() : r.json().then(function (e) { throw new Error(e.error || r.status); });
   }).then(function () { toast('Settings saved', 'ok'); })
@@ -682,12 +811,13 @@ function saveSettings(a) {
 }
 
 function testNotification(a) {
+  toast('Sending test…', 'info');
   fetch('/api/accounts/' + a.id + '/test', { method: 'POST' }).then(function (r) {
     return r.json().then(function (d) { return { ok: r.ok, d: d }; });
   }).then(function (res) {
-    if (res.ok) toast('Test notification sent', 'ok');
+    if (res.ok) toast('Test notification sent ✅', 'ok');
     else toast('Test failed: ' + (res.d.error || 'unknown'), 'err');
-  });
+  }).catch(function (e) { toast('Test failed: ' + e.message, 'err'); });
 }
 
 function renderJoins() {
@@ -738,10 +868,24 @@ function renderJoinSelect() {
   sel.value = cur;
 }
 
-function refreshAll() { renderAccounts(); renderSettings(); renderJoins(); renderFilter(); renderJoinSelect(); }
+function renderAutoJoin() {
+  var wrap = $('autoJoinList');
+  if (!autoJoinInvites.length) { wrap.innerHTML = '<p class="muted">No auto-join invites yet.</p>'; updateStats(); return; }
+  var html = '';
+  for (var i=0;i<autoJoinInvites.length;i++) {
+    var code = autoJoinInvites[i];
+    html += '<span class="invite-tag">' + esc(code) +
+      ' <button data-invite="' + esc(code) + '" title="Remove">✕</button></span>';
+  }
+  wrap.innerHTML = html;
+  updateStats();
+}
+
+function refreshAll() { renderAccounts(); renderSettings(); renderJoins(); renderFilter(); renderJoinSelect(); renderAutoJoin(); }
 
 socket.on('initial', function (d) {
   accounts = d.accounts || []; joins = d.joins || []; joinsTotal = d.joinsTotal || joins.length;
+  autoJoinInvites = d.autoJoinInvites || [];
   var hasEnv = accounts.some(function(a){return a.fromEnv;});
   $('envNotice').classList.toggle('hide', !hasEnv);
   refreshAll();
@@ -786,6 +930,7 @@ socket.on('qrReady', function (d) {
 });
 socket.on('qrScanned', function (d) { $('addMsg').textContent = 'QR scanned by ' + d.username + ' — finishing login…'; });
 socket.on('joinsCleared', function () { joins = []; joinsTotal = 0; renderJoins(); updateStats(); toast('Join history cleared', 'info'); });
+socket.on('autoJoinUpdated', function (list) { autoJoinInvites = list || []; renderAutoJoin(); });
 socket.on('connect_error', function (e) {
   if (e.message === 'unauthorized') location.href = '/login';
 });
@@ -834,11 +979,34 @@ $('joinBtn').onclick = function () {
     }).catch(function (e) { toast('Join failed: ' + e.message, 'err'); });
 };
 
+$('autoJoinAddBtn').onclick = function () {
+  var val = $('autoJoinInput').value.trim();
+  if (!val) return toast('Enter an invite', 'err');
+  fetch('/api/auto-join', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ invite: val }) })
+    .then(function (r) { return r.json().then(function (d) { return { ok: r.ok, d: d }; }); })
+    .then(function (res) {
+      if (!res.ok) { toast('Add failed: ' + (res.d.error || 'unknown'), 'err'); return; }
+      $('autoJoinInput').value = '';
+      toast('Invite added ✅', 'ok');
+    }).catch(function (e) { toast('Add failed: ' + e.message, 'err'); });
+};
+
+$('autoJoinList').addEventListener('click', function (e) {
+  var btn = e.target.closest('button[data-invite]'); if (!btn) return;
+  var code = btn.dataset.invite;
+  fetch('/api/auto-join', { method: 'DELETE', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ invite: code }) })
+    .then(function () { toast('Invite removed', 'info'); })
+    .catch(function (e) { toast('Remove failed: ' + e.message, 'err'); });
+});
+
 $('filterAccount').onchange = renderJoins;
 $('filterSearch').oninput = renderJoins;
 $('refreshBtn').onclick = function () {
   fetch('/api/state').then(function(r){return r.json();}).then(function(d){
     accounts = d.accounts || []; joins = d.joins || []; joinsTotal = d.joinsTotal || joins.length;
+    autoJoinInvites = d.autoJoinInvites || [];
     refreshAll();
   });
 };
@@ -860,6 +1028,7 @@ function accountView(a) {
   return {
     id: a._id, label: a.label, method: a.method, enabled: a.enabled,
     notifyTargetId: a.notifyTargetId, notifyType: a.notifyType,
+    notifyOnGuildJoin: a.notifyOnGuildJoin !== false,
     monitoredGuildIds: a.monitoredGuildIds, fromEnv: a.fromEnv,
     tag: client?.user?.tag || null,
     status: client ? (client.user ? 'ready' : 'pending') : 'off',
@@ -878,6 +1047,7 @@ app.get('/api/state', (_req, res) => res.json({
   accounts: store.accounts.map(accountView),
   joins: store.joins.slice(0, 500),
   joinsTotal: store.joins.length,
+  autoJoinInvites: store.autoJoinInvites,
 }));
 
 app.post('/api/accounts', async (req, res) => {
@@ -887,17 +1057,14 @@ app.post('/api/accounts', async (req, res) => {
     _id: randomUUID(),
     label: (body.label || '').trim() || `${body.method}-${Date.now()}`,
     method: body.method, createdAt: Date.now(), enabled: true,
-    notifyTargetId: '', notifyType: 'auto', monitoredGuildIds: [], fromEnv: false,
+    notifyTargetId: '', notifyType: 'auto', notifyOnGuildJoin: true,
+    monitoredGuildIds: [], fromEnv: false,
   };
   if (body.method === 'token') account.token = body.token;
   if (body.method === 'password') { account.email = body.email; account.password = body.password; account.totpSecret = body.totpSecret; }
   if (body.method === 'passkey') { account.passkeyCredentialId = body.passkeyCredentialId; account.passkeyPrivateKey = body.passkeyPrivateKey; account.passkeyUserHandle = body.passkeyUserHandle; }
-  try {
-    await insertAccount(account);
-  } catch (e) {
-    log.error(`account DB insert failed: ${e.message}`);
-    return res.status(500).json({ error: 'database error' });
-  }
+  try { await insertAccount(account); }
+  catch (e) { log.error(`account DB insert failed: ${e.message}`); return res.status(500).json({ error: 'database error' }); }
   store.accounts.push(account);
   res.json({ account: accountView(account) });
   loginAccount(account).then((client) => {
@@ -910,6 +1077,7 @@ app.patch('/api/accounts/:id', async (req, res) => {
   if (!a) return res.status(404).json({ error: 'not found' });
   const b = req.body || {};
   if (typeof b.enabled === 'boolean') a.enabled = b.enabled;
+  if (typeof b.notifyOnGuildJoin === 'boolean') a.notifyOnGuildJoin = b.notifyOnGuildJoin;
   if (typeof b.notifyTargetId === 'string') a.notifyTargetId = b.notifyTargetId.trim();
   if (typeof b.notifyType === 'string') a.notifyType = b.notifyType;
   if (Array.isArray(b.monitoredGuildIds)) a.monitoredGuildIds = b.monitoredGuildIds.filter((x) => typeof x === 'string');
@@ -923,6 +1091,7 @@ app.post('/api/accounts/:id/test', async (req, res) => {
   if (!a) return res.status(404).json({ error: 'not found' });
   const client = clients.get(a._id);
   if (!client) return res.status(400).json({ error: 'account not connected' });
+  if (!client.user) return res.status(400).json({ error: 'account is still connecting — wait for "ready" status' });
   if (!a.notifyTargetId) return res.status(400).json({ error: 'no destination configured' });
   try {
     await sendNotification(a, client, { name: 'TEST GUILD' }, { tag: 'test-user#0000', id: '000000000000000000' }, Date.now(), true);
@@ -968,6 +1137,37 @@ app.post('/api/accounts/:id/restart', async (req, res) => {
   loginAccount(a).catch((e) => io.emit('accountStatus', { id: a._id, status: 'error', error: e.message }));
 });
 
+// ---------- auto-join invites API ----------
+app.post('/api/auto-join', async (req, res) => {
+  const raw = (req.body?.invite || '').trim();
+  if (!raw) return res.status(400).json({ error: 'invite required' });
+  const code = extractInviteCode(raw);
+  if (!code) return res.status(400).json({ error: 'invalid invite' });
+  if (store.autoJoinInvites.includes(code)) return res.status(400).json({ error: 'already in list' });
+  const next = [...store.autoJoinInvites, code];
+  try { await saveAutoJoinInvites(next); } catch (e) { return res.status(500).json({ error: 'db error' }); }
+  io.emit('autoJoinUpdated', store.autoJoinInvites);
+  // Try to join with every ready account right now
+  for (const [accId, client] of clients.entries()) {
+    if (!client?.user) continue;
+    try {
+      if (typeof client.acceptInvite === 'function') {
+        await client.acceptInvite(code, { bypassVerify: true, bypassOnboarding: true });
+        log.info(`[${accId}] auto-joined invite ${code}`);
+      }
+    } catch (e) { log.warn(`[${accId}] auto-join ${code} failed: ${e.message}`); }
+  }
+  res.json({ ok: true, autoJoinInvites: store.autoJoinInvites });
+});
+
+app.delete('/api/auto-join', async (req, res) => {
+  const code = extractInviteCode(req.body?.invite || '');
+  const next = store.autoJoinInvites.filter((c) => c !== code);
+  try { await saveAutoJoinInvites(next); } catch (e) { return res.status(500).json({ error: 'db error' }); }
+  io.emit('autoJoinUpdated', store.autoJoinInvites);
+  res.json({ ok: true, autoJoinInvites: store.autoJoinInvites });
+});
+
 app.get('/api/joins', (req, res) => {
   const limit = Math.min(parseInt(req.query.limit) || 200, 5000);
   res.json({ joins: store.joins.slice(0, limit) });
@@ -997,6 +1197,7 @@ io.on('connection', (socket) => {
     accounts: store.accounts.map(accountView),
     joins: store.joins.slice(0, 200),
     joinsTotal: store.joins.length,
+    autoJoinInvites: store.autoJoinInvites,
   });
 });
 
@@ -1016,7 +1217,7 @@ httpServer.listen(PORT, () => log.info(`Dashboard: http://localhost:${PORT}`));
   }
 })();
 
-// ---------- self-ping every 5 minutes ----------
+// self-ping
 setInterval(async () => {
   try {
     const res = await fetch(`${SELF_URL}/healthz`, { method: 'GET' });
