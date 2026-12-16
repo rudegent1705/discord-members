@@ -1,26 +1,25 @@
-// app.js — Selfbot Nexus 
+// app.js — Selfbot Nexus — PostgreSQL (Render) persistence + self-ping + full dashboard
 import 'dotenv/config';
 import express from 'express';
 import cookieSession from 'cookie-session';
 import { createServer } from 'http';
 import { Server } from 'socket.io';
 import QRCode from 'qrcode';
-import { readFileSync, writeFileSync, existsSync, mkdirSync, renameSync } from 'fs';
-import { dirname, join } from 'path';
-import { fileURLToPath } from 'url';
+import pg from 'pg';
 import { randomUUID, timingSafeEqual } from 'crypto';
 
-const __dirname = dirname(fileURLToPath(import.meta.url));
+const { Pool } = pg;
 
 // ---------- config ----------
 const PANEL_PASSWORD = process.env.PANEL_PASSWORD?.trim();
 const PANEL_USER = process.env.PANEL_USER?.trim() || '';
-if (!PANEL_PASSWORD) {
-  console.error('❌ PANEL_PASSWORD missing — refusing to start.');
-  process.exit(1);
-}
+const DATABASE_URL = process.env.DATABASE_URL?.trim();
+if (!PANEL_PASSWORD) { console.error('❌ PANEL_PASSWORD missing'); process.exit(1); }
+if (!DATABASE_URL) { console.error('❌ DATABASE_URL missing'); process.exit(1); }
+
 const PORT = parseInt(process.env.PORT || process.env.WEB_PORT || '3000', 10);
 const IS_HTTPS = process.env.RENDER === 'true' || process.env.NODE_ENV === 'production';
+const SELF_URL = process.env.SELF_URL || 'https://discord-members.onrender.com';
 
 // ---------- logger ----------
 const ts = () => new Date().toISOString();
@@ -29,81 +28,140 @@ const log = {
   warn: (m) => console.warn(`[${ts()}] [WARN] ${m}`),
   error: (m) => console.error(`[${ts()}] [ERR ] ${m}`),
 };
-
 function safeEqual(a, b) {
   const ba = Buffer.from(String(a ?? ''));
   const bb = Buffer.from(String(b ?? ''));
-  if (ba.length !== bb.length) return false;
-  return timingSafeEqual(ba, bb);
+  return ba.length === bb.length && timingSafeEqual(ba, bb);
 }
 
-// ---------- store ----------
-const dataDir = join(__dirname, 'data');
-mkdirSync(dataDir, { recursive: true });
-const storePath = join(dataDir, 'store.json');
-const storeTmp  = join(dataDir, 'store.json.tmp');
+// ---------- postgres ----------
+const pool = new Pool({
+  connectionString: DATABASE_URL,
+  ssl: /render\.com/i.test(DATABASE_URL) ? { rejectUnauthorized: false } : false,
+});
 
-let store = { accounts: [], joins: [], nextJoinId: 1 };
-if (existsSync(storePath)) {
-  try {
-    const p = JSON.parse(readFileSync(storePath, 'utf8'));
-    if (p && Array.isArray(p.accounts)) store = p;
-  } catch (e) { log.error(`store.json unreadable: ${e.message}`); }
-}
-store.accounts = store.accounts.map((a) => ({
-  enabled: true, notifyTargetId: '', notifyType: 'auto',
-  monitoredGuildIds: [], fromEnv: false, ...a,
-}));
+let store = { accounts: [], joins: [] };
 
-let saveTimer = null;
-function persist() {
-  try {
-    writeFileSync(storeTmp, JSON.stringify(store, null, 2));
-    renameSync(storeTmp, storePath);
-  } catch (e) { log.error(`Store save failed: ${e.message}`); }
-}
-function scheduleSave() {
-  if (saveTimer) return;
-  saveTimer = setTimeout(() => { saveTimer = null; persist(); }, 500);
-}
-
-// ---------- env accounts ----------
-function collectEnvAccounts() {
-  const out = [];
-  const token = process.env.DISCORD_TOKEN?.trim();
-  const email = process.env.EMAIL?.trim();
-  const password = process.env.PASSWORD?.trim();
-  const totp = process.env.TOTP_SECRET?.trim();
-  const label = process.env.ACCOUNT_LABEL?.trim() || 'env-default';
-  const notifyId = process.env.NOTIFY_TARGET_ID?.trim() || '';
-  if (token || (email && password)) {
-    out.push({ label, method: token ? 'token' : 'password', token, email, password, totpSecret: totp, notifyTargetId: notifyId });
-  }
-  const json = process.env.ACCOUNTS_JSON?.trim();
-  if (json) {
-    try { const arr = JSON.parse(json); if (Array.isArray(arr)) out.push(...arr); }
-    catch (e) { log.warn(`ACCOUNTS_JSON parse failed: ${e.message}`); }
-  }
-  return out;
+async function initDb() {
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS accounts (
+      id TEXT PRIMARY KEY,
+      label TEXT,
+      method TEXT,
+      enabled BOOLEAN DEFAULT true,
+      notify_target_id TEXT DEFAULT '',
+      notify_type TEXT DEFAULT 'auto',
+      monitored_guild_ids JSONB DEFAULT '[]',
+      from_env BOOLEAN DEFAULT false,
+      token TEXT,
+      email TEXT,
+      password TEXT,
+      totp_secret TEXT,
+      passkey_credential_id TEXT,
+      passkey_private_key TEXT,
+      passkey_user_handle TEXT,
+      created_at BIGINT
+    );
+  `);
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS joins (
+      id SERIAL PRIMARY KEY,
+      account_id TEXT REFERENCES accounts(id) ON DELETE CASCADE,
+      account_label TEXT,
+      guild_id TEXT,
+      guild_name TEXT,
+      user_id TEXT,
+      user_tag TEXT,
+      joined_at BIGINT,
+      source TEXT,
+      notified BOOLEAN DEFAULT false
+    );
+  `);
+  await pool.query(`CREATE INDEX IF NOT EXISTS idx_joins_joined_at ON joins(joined_at DESC);`);
+  log.info('✅ PostgreSQL tables ready');
 }
 
-for (const envAcc of collectEnvAccounts()) {
-  if (!envAcc.label) envAcc.label = `${envAcc.method || 'account'}-${Date.now()}`;
-  const existing = store.accounts.find((a) => a.fromEnv && a.label === envAcc.label);
-  if (existing) {
-    const preserved = { id: existing.id, createdAt: existing.createdAt };
-    Object.assign(existing, envAcc, preserved, { fromEnv: true });
-    log.info(`Refreshed env account: ${envAcc.label}`);
-  } else {
-    store.accounts.push({
-      id: randomUUID(), enabled: true,
-      notifyTargetId: envAcc.notifyTargetId || '', notifyType: 'auto',
-      monitoredGuildIds: [], fromEnv: true, createdAt: Date.now(), ...envAcc,
-    });
-    log.info(`Imported env account: ${envAcc.label}`);
-  }
+async function loadStore() {
+  const accRes = await pool.query('SELECT * FROM accounts ORDER BY created_at');
+  const joinRes = await pool.query('SELECT * FROM joins ORDER BY joined_at DESC LIMIT 5000');
+  store.accounts = accRes.rows.map(rowToAccount);
+  store.joins = joinRes.rows.map(rowToJoin);
+  log.info(`Loaded ${store.accounts.length} accounts, ${store.joins.length} joins from PostgreSQL`);
 }
-if (collectEnvAccounts().length) scheduleSave();
+
+function rowToAccount(r) {
+  return {
+    _id: r.id, label: r.label, method: r.method, enabled: r.enabled,
+    notifyTargetId: r.notify_target_id || '',
+    notifyType: r.notify_type || 'auto',
+    monitoredGuildIds: Array.isArray(r.monitored_guild_ids) ? r.monitored_guild_ids : [],
+    fromEnv: r.from_env || false,
+    token: r.token, email: r.email, password: r.password, totpSecret: r.totp_secret,
+    passkeyCredentialId: r.passkey_credential_id,
+    passkeyPrivateKey: r.passkey_private_key,
+    passkeyUserHandle: r.passkey_user_handle,
+    createdAt: Number(r.created_at),
+  };
+}
+
+function rowToJoin(r) {
+  return {
+    id: r.id, accountId: r.account_id, accountLabel: r.account_label || '',
+    guild_id: r.guild_id, guild_name: r.guild_name,
+    user_id: r.user_id, user_tag: r.user_tag,
+    joined_at: Number(r.joined_at), source: r.source, notified: r.notified,
+  };
+}
+
+async function insertAccount(account) {
+  await pool.query(`
+    INSERT INTO accounts (id, label, method, enabled, notify_target_id, notify_type,
+      monitored_guild_ids, from_env, token, email, password, totp_secret,
+      passkey_credential_id, passkey_private_key, passkey_user_handle, created_at)
+    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
+  `, [
+    account._id, account.label, account.method, account.enabled,
+    account.notifyTargetId, account.notifyType,
+    JSON.stringify(account.monitoredGuildIds || []), account.fromEnv || false,
+    account.token, account.email, account.password, account.totpSecret,
+    account.passkeyCredentialId, account.passkeyPrivateKey, account.passkeyUserHandle,
+    account.createdAt || Date.now(),
+  ]);
+}
+
+async function updateAccount(account) {
+  await pool.query(`
+    UPDATE accounts SET label=$2, method=$3, enabled=$4, notify_target_id=$5, notify_type=$6,
+      monitored_guild_ids=$7, token=$8, email=$9, password=$10, totp_secret=$11
+    WHERE id=$1
+  `, [
+    account._id, account.label, account.method, account.enabled,
+    account.notifyTargetId, account.notifyType,
+    JSON.stringify(account.monitoredGuildIds || []),
+    account.token, account.email, account.password, account.totpSecret,
+  ]);
+}
+
+async function deleteAccountRow(id) {
+  await pool.query('DELETE FROM accounts WHERE id=$1', [id]);
+}
+
+async function insertJoin(row) {
+  const res = await pool.query(`
+    INSERT INTO joins (account_id, account_label, guild_id, guild_name, user_id, user_tag, joined_at, source, notified)
+    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id
+  `, [row.accountId, row.accountLabel, row.guild_id, row.guild_name, row.user_id, row.user_tag, row.joined_at, row.source, row.notified]);
+  return res.rows[0].id;
+}
+
+async function markNotified(joinId) {
+  await pool.query('UPDATE joins SET notified=true WHERE id=$1', [joinId]);
+}
+
+async function clearJoins() {
+  await pool.query('DELETE FROM joins');
+  store.joins = [];
+}
 
 // ---------- discord library ----------
 let lib, ClientClass;
@@ -115,22 +173,17 @@ try {
   log.error(`Cannot load @shyzg/discord.js-selfbot: ${e.message}`);
   process.exit(1);
 }
-
 const clients = new Map();
 
 // ---------- notifications ----------
 async function sendNotification(account, client, guild, user, joinedAt, isTest = false) {
   const target = account.notifyTargetId?.trim();
   if (!target) throw new Error('no destination configured');
-
   const content =
     `${isTest ? '🧪 **TEST** ' : ''}🆕 **New member** in **${guild.name}**\n` +
-    `👤 **${user.tag}** (\`${user.id}\`)\n` +
-    `📅 ${new Date(joinedAt).toISOString()}\n` +
+    `👤 **${user.tag}** (\`${user.id}\`)\n📅 ${new Date(joinedAt).toISOString()}\n` +
     `🔑 Account: \`${account.label}\``;
-
   const type = (account.notifyType || 'auto').toLowerCase();
-
   if (type === 'webhook' || /^https?:\/\//i.test(target)) {
     const res = await fetch(target, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -158,17 +211,16 @@ async function sendNotification(account, client, guild, user, joinedAt, isTest =
 // ---------- client factory ----------
 function createClient(account) {
   const client = new ClientClass({ checkUpdate: false });
-  const accountId = account.id;
+  const accountId = account._id;
   const dedupe = new Map();
   const isDup = (gid, uid) => {
     const key = `${gid}:${uid}`;
     const now = Date.now();
     for (const [k, t] of dedupe) if (now - t > 30_000) dedupe.delete(k);
     if (dedupe.has(key)) return true;
-    dedupe.set(key, now);
-    return false;
+    dedupe.set(key, now); return false;
   };
-  const getAccount = () => store.accounts.find((a) => a.id === accountId);
+  const getAccount = () => store.accounts.find((a) => a._id === accountId);
 
   async function recordJoin(guild, user, source) {
     const acc = getAccount();
@@ -179,20 +231,26 @@ function createClient(account) {
     if (acc.monitoredGuildIds?.length && !acc.monitoredGuildIds.includes(guild.id)) return;
 
     const row = {
-      id: store.nextJoinId++, accountId, accountLabel: acc.label,
+      id: null, accountId, accountLabel: acc.label,
       guild_id: guild.id, guild_name: guild.name,
       user_id: user.id, user_tag: user.tag,
       joined_at: Date.now(), source, notified: false,
     };
+    try {
+      row.id = await insertJoin(row);
+    } catch (e) {
+      log.error(`join DB insert failed: ${e.message}`);
+    }
     store.joins.unshift(row);
     if (store.joins.length > 5000) store.joins = store.joins.slice(0, 5000);
-    scheduleSave();
     log.info(`[${acc.label}] JOIN ${user.tag} (${user.id}) -> ${guild.name} [${source}]`);
     io.emit('newJoin', row);
-
     if (acc.notifyTargetId) {
-      try { await sendNotification(acc, client, guild, user, row.joined_at); row.notified = true; }
-      catch (e) { log.warn(`[${acc.label}] notify failed: ${e.message}`); }
+      try {
+        await sendNotification(acc, client, guild, user, row.joined_at);
+        row.notified = true;
+        if (row.id) await markNotified(row.id).catch(() => {});
+      } catch (e) { log.warn(`[${acc.label}] notify failed: ${e.message}`); }
     }
   }
 
@@ -206,7 +264,6 @@ function createClient(account) {
     recordJoin(msg.guild, user, 'type7').catch(() => {});
   });
 
-  // Raw GUILD_MEMBER_ADD — cache only
   client.on('raw', (pkt) => {
     if (pkt.t !== 'GUILD_MEMBER_ADD') return;
     const guild = client.guilds.cache.get(pkt.d.guild_id);
@@ -240,14 +297,13 @@ function createClient(account) {
     io.emit('accountStatus', { id: accountId, status: 'error', error: e.message });
   });
   client.on('warn', (m) => log.warn(`[${account.label}] ${m}`));
-
   return client;
 }
 
 // ---------- login dispatcher ----------
 async function loginAccount(account) {
   const client = createClient(account);
-  clients.set(account.id, client);
+  clients.set(account._id, client);
   const method = account.method;
   try {
     if (method === 'token') {
@@ -258,8 +314,7 @@ async function loginAccount(account) {
     if (method === 'password') {
       if (!account.email || !account.password) throw new Error('missing email/password');
       if (typeof client.normalLogin !== 'function') throw new Error('normalLogin unavailable');
-      const opts = {};
-      if (account.totpSecret) opts.totpSecret = account.totpSecret;
+      const opts = {}; if (account.totpSecret) opts.totpSecret = account.totpSecret;
       await client.normalLogin(account.email, account.password, opts);
       return client;
     }
@@ -269,13 +324,14 @@ async function loginAccount(account) {
         onQRCode: async (url) => {
           try {
             const dataUrl = await QRCode.toDataURL(url, { width: 320 });
-            io.emit('qrReady', { accountId: account.id, dataUrl });
+            io.emit('qrReady', { accountId: account._id, dataUrl });
           } catch (e) { log.error(`QR render failed: ${e.message}`); }
         },
-        onUserData: (user) => io.emit('qrScanned', { accountId: account.id, username: user.username }),
+        onUserData: (user) => io.emit('qrScanned', { accountId: account._id, username: user.username }),
       });
       if (client.token && !account.token) {
-        account.token = client.token; account.method = 'token'; scheduleSave();
+        account.token = client.token; account.method = 'token';
+        await updateAccount(account);
       }
       return client;
     }
@@ -292,54 +348,48 @@ async function loginAccount(account) {
     throw new Error(`unknown login method: ${method}`);
   } catch (e) {
     log.error(`[${account.label}] login failed: ${e.message}`);
-    io.emit('accountStatus', { id: account.id, status: 'error', error: e.message });
-    clients.delete(account.id);
+    io.emit('accountStatus', { id: account._id, status: 'error', error: e.message });
+    clients.delete(account._id);
     throw e;
   }
 }
 
 // ---------- express ----------
 const app = express();
-app.set('trust proxy', 1); // Render terminates TLS before us
+app.set('trust proxy', 1);
 app.use(express.json({ limit: '1mb' }));
 
 const sessionMw = cookieSession({
-  name: 'nexus',
-  keys: [PANEL_PASSWORD],
+  name: 'nexus', keys: [PANEL_PASSWORD],
   maxAge: 7 * 24 * 60 * 60 * 1000,
-  sameSite: 'lax',
-  secure: IS_HTTPS,
-  httpOnly: true,
+  sameSite: 'lax', secure: IS_HTTPS, httpOnly: true,
 });
-
 app.use(sessionMw);
 
-// ---- public: login page + login POST ----
+// ---------- /healthz ----------
+app.get('/healthz', (_req, res) => res.json({ ok: true, ts: Date.now() }));
+
+// ---------- login page ----------
 app.get('/login', (_req, res) => {
   res.type('html').send(`<!DOCTYPE html><html><head><meta charset="utf-8"><title>Nexus Login</title>
-<style>
-body{background:radial-gradient(1200px 600px at 10% -10%,#0a1a3a,#05070d);color:#c9e6ff;font-family:ui-monospace,'Fira Code',monospace;display:flex;align-items:center;justify-content:center;height:100vh;margin:0}
-form{background:rgba(10,20,40,.85);backdrop-filter:blur(12px);padding:2rem;border-radius:16px;border:1px solid #0ff3;box-shadow:0 0 40px #0ff3,inset 0 0 40px #0ff08;width:340px}
+<style>body{background:radial-gradient(1200px 600px at 10% -10%,#0a1a3a,#05070d);color:#c9e6ff;font-family:ui-monospace,monospace;display:flex;align-items:center;justify-content:center;height:100vh;margin:0}
+form{background:rgba(10,20,40,.85);backdrop-filter:blur(12px);padding:2rem;border-radius:16px;border:1px solid #0ff3;box-shadow:0 0 40px #0ff3;width:340px}
 h3{margin:0 0 1.2rem;background:linear-gradient(90deg,#0ff,#8ef,#08f);-webkit-background-clip:text;background-clip:text;color:transparent;letter-spacing:.08em;font-size:1.2rem}
-input{display:block;margin:.6rem 0;padding:.75rem;width:100%;box-sizing:border-box;background:#081020;color:#c9e6ff;border:1px solid #0ff4;border-radius:9px;font:inherit;outline:none;transition:.2s}
+input{display:block;margin:.6rem 0;padding:.75rem;width:100%;box-sizing:border-box;background:#081020;color:#c9e6ff;border:1px solid #0ff4;border-radius:9px;font:inherit;outline:none}
 input:focus{border-color:#0ff;box-shadow:0 0 12px #0ff4}
 button{padding:.75rem 1.2rem;width:100%;background:linear-gradient(90deg,#0ff,#08f);border:0;border-radius:9px;color:#000;font-weight:700;cursor:pointer;margin-top:.5rem;font:inherit}
-button:hover{transform:translateY(-1px);box-shadow:0 4px 18px #0ff6}
 .err{color:#f36;font-size:.85rem;margin-top:.6rem;min-height:1.2em}
 </style></head><body><form id="f"><h3>⚡ NEXUS LOGIN</h3>
-<input name="user" placeholder="username (leave blank if not set)" autocomplete="username">
-<input name="pass" type="password" placeholder="password" required autofocus autocomplete="current-password">
+<input name="user" placeholder="username (leave blank if not set)">
+<input name="pass" type="password" placeholder="password" required autofocus>
 <button>Enter</button><div class="err" id="e"></div></form>
 <script>
 document.getElementById('f').onsubmit = async (ev) => {
   ev.preventDefault();
   try {
-    const r = await fetch('/api/login', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ user: ev.target.user.value, password: ev.target.pass.value }),
-    });
-    if (r.ok) location.href = '/';
-    else document.getElementById('e').textContent = 'Wrong password';
+    const r = await fetch('/api/login', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ user: ev.target.user.value, password: ev.target.pass.value }) });
+    if (r.ok) location.href = '/'; else document.getElementById('e').textContent = 'Wrong password';
   } catch (err) { document.getElementById('e').textContent = 'Network error'; }
 };
 </script></body></html>`);
@@ -353,14 +403,13 @@ app.post('/api/login', (req, res) => {
   res.json({ ok: true });
 });
 
-// ---- auth gate: everything below requires session ----
 app.use((req, res, next) => {
   if (req.session?.authed) return next();
   if (req.path.startsWith('/api/')) return res.status(401).json({ error: 'unauthorized' });
   res.redirect('/login');
 });
 
-// ---------- dashboard ----------
+// ---------- dashboard HTML ----------
 const DASHBOARD_HTML = `<!DOCTYPE html>
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Selfbot Nexus</title>
 <style>
@@ -504,7 +553,7 @@ button.small{padding:.28rem .55rem;font-size:.75rem}
 
 <script src="/socket.io/socket.io.js"></script>
 <script>
-var socket = io();
+var socket = io({ transports: ['websocket', 'polling'] });
 var $ = function (id) { return document.getElementById(id); };
 var accounts = [], joins = [], joinsTotal = 0, selectedAccountId = null;
 
@@ -738,7 +787,6 @@ socket.on('qrReady', function (d) {
 socket.on('qrScanned', function (d) { $('addMsg').textContent = 'QR scanned by ' + d.username + ' — finishing login…'; });
 socket.on('joinsCleared', function () { joins = []; joinsTotal = 0; renderJoins(); updateStats(); toast('Join history cleared', 'info'); });
 socket.on('connect_error', function (e) {
-  console.warn('socket error', e.message);
   if (e.message === 'unauthorized') location.href = '/login';
 });
 
@@ -808,18 +856,17 @@ app.get('/', (_req, res) => res.type('html').send(DASHBOARD_HTML));
 
 // ---------- helpers ----------
 function accountView(a) {
-  const client = clients.get(a.id);
+  const client = clients.get(a._id);
   return {
-    id: a.id, label: a.label, method: a.method, enabled: a.enabled,
+    id: a._id, label: a.label, method: a.method, enabled: a.enabled,
     notifyTargetId: a.notifyTargetId, notifyType: a.notifyType,
     monitoredGuildIds: a.monitoredGuildIds, fromEnv: a.fromEnv,
     tag: client?.user?.tag || null,
     status: client ? (client.user ? 'ready' : 'pending') : 'off',
     guilds: [...(client?.guilds?.cache?.values() || [])].map((g) => ({ id: g.id, name: g.name, memberCount: g.memberCount })),
-    joinCount: store.joins.filter((j) => j.accountId === a.id).length,
+    joinCount: store.joins.filter((j) => j.accountId === a._id).length,
   };
 }
-
 function extractInviteCode(input) {
   const s = String(input || '').trim();
   const m = s.match(/(?:discord\.gg\/|discord\.com\/invite\/)?([a-zA-Z0-9-]{2,})/);
@@ -827,19 +874,17 @@ function extractInviteCode(input) {
 }
 
 // ---------- API ----------
-app.get('/api/state', (_req, res) => {
-  res.json({
-    accounts: store.accounts.map(accountView),
-    joins: store.joins.slice(0, 500),
-    joinsTotal: store.joins.length,
-  });
-});
+app.get('/api/state', (_req, res) => res.json({
+  accounts: store.accounts.map(accountView),
+  joins: store.joins.slice(0, 500),
+  joinsTotal: store.joins.length,
+}));
 
 app.post('/api/accounts', async (req, res) => {
   const body = req.body || {};
   if (!body.method) return res.status(400).json({ error: 'method required' });
   const account = {
-    id: randomUUID(),
+    _id: randomUUID(),
     label: (body.label || '').trim() || `${body.method}-${Date.now()}`,
     method: body.method, createdAt: Date.now(), enabled: true,
     notifyTargetId: '', notifyType: 'auto', monitoredGuildIds: [], fromEnv: false,
@@ -847,33 +892,36 @@ app.post('/api/accounts', async (req, res) => {
   if (body.method === 'token') account.token = body.token;
   if (body.method === 'password') { account.email = body.email; account.password = body.password; account.totpSecret = body.totpSecret; }
   if (body.method === 'passkey') { account.passkeyCredentialId = body.passkeyCredentialId; account.passkeyPrivateKey = body.passkeyPrivateKey; account.passkeyUserHandle = body.passkeyUserHandle; }
+  try {
+    await insertAccount(account);
+  } catch (e) {
+    log.error(`account DB insert failed: ${e.message}`);
+    return res.status(500).json({ error: 'database error' });
+  }
   store.accounts.push(account);
-  scheduleSave();
   res.json({ account: accountView(account) });
   loginAccount(account).then((client) => {
-    io.emit('accountStatus', { id: account.id, status: 'ready', tag: client.user?.tag });
-  }).catch((e) => {
-    io.emit('accountStatus', { id: account.id, status: 'error', error: e.message });
-  });
+    io.emit('accountStatus', { id: account._id, status: 'ready', tag: client.user?.tag });
+  }).catch((e) => io.emit('accountStatus', { id: account._id, status: 'error', error: e.message }));
 });
 
-app.patch('/api/accounts/:id', (req, res) => {
-  const a = store.accounts.find((x) => x.id === req.params.id);
+app.patch('/api/accounts/:id', async (req, res) => {
+  const a = store.accounts.find((x) => x._id === req.params.id);
   if (!a) return res.status(404).json({ error: 'not found' });
   const b = req.body || {};
   if (typeof b.enabled === 'boolean') a.enabled = b.enabled;
   if (typeof b.notifyTargetId === 'string') a.notifyTargetId = b.notifyTargetId.trim();
   if (typeof b.notifyType === 'string') a.notifyType = b.notifyType;
   if (Array.isArray(b.monitoredGuildIds)) a.monitoredGuildIds = b.monitoredGuildIds.filter((x) => typeof x === 'string');
-  scheduleSave();
+  try { await updateAccount(a); } catch (e) { log.error(`account update failed: ${e.message}`); }
   io.emit('accountUpdated', accountView(a));
   res.json({ account: accountView(a) });
 });
 
 app.post('/api/accounts/:id/test', async (req, res) => {
-  const a = store.accounts.find((x) => x.id === req.params.id);
+  const a = store.accounts.find((x) => x._id === req.params.id);
   if (!a) return res.status(404).json({ error: 'not found' });
-  const client = clients.get(a.id);
+  const client = clients.get(a._id);
   if (!client) return res.status(400).json({ error: 'account not connected' });
   if (!a.notifyTargetId) return res.status(400).json({ error: 'no destination configured' });
   try {
@@ -883,9 +931,9 @@ app.post('/api/accounts/:id/test', async (req, res) => {
 });
 
 app.post('/api/accounts/:id/join', async (req, res) => {
-  const a = store.accounts.find((x) => x.id === req.params.id);
+  const a = store.accounts.find((x) => x._id === req.params.id);
   if (!a) return res.status(404).json({ error: 'not found' });
-  const client = clients.get(a.id);
+  const client = clients.get(a._id);
   if (!client) return res.status(400).json({ error: 'account not connected' });
   const code = extractInviteCode(req.body?.invite);
   if (!code) return res.status(400).json({ error: 'invite required' });
@@ -898,29 +946,26 @@ app.post('/api/accounts/:id/join', async (req, res) => {
       guild = await invite.acceptInvite(true);
     } else throw new Error('library lacks acceptInvite/fetchInvite');
     res.json({ ok: true, guildName: guild?.name || null });
-  } catch (e) {
-    log.error(`[${a.label}] join failed for ${code}: ${e.message}`);
-    res.status(500).json({ error: e.message });
-  }
+  } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
 app.delete('/api/accounts/:id', async (req, res) => {
   const id = req.params.id;
   const client = clients.get(id);
   if (client) { try { await client.destroy(); } catch {} clients.delete(id); }
-  store.accounts = store.accounts.filter((a) => a.id !== id);
-  scheduleSave();
+  try { await deleteAccountRow(id); } catch (e) { log.error(`account delete failed: ${e.message}`); }
+  store.accounts = store.accounts.filter((a) => a._id !== id);
   io.emit('accountRemoved', { id });
   res.json({ ok: true });
 });
 
 app.post('/api/accounts/:id/restart', async (req, res) => {
-  const a = store.accounts.find((x) => x.id === req.params.id);
+  const a = store.accounts.find((x) => x._id === req.params.id);
   if (!a) return res.status(404).json({ error: 'not found' });
-  const existing = clients.get(a.id);
-  if (existing) { try { await existing.destroy(); } catch {} clients.delete(a.id); }
+  const existing = clients.get(a._id);
+  if (existing) { try { await existing.destroy(); } catch {} clients.delete(a._id); }
   res.json({ ok: true });
-  loginAccount(a).catch((e) => io.emit('accountStatus', { id: a.id, status: 'error', error: e.message }));
+  loginAccount(a).catch((e) => io.emit('accountStatus', { id: a._id, status: 'error', error: e.message }));
 });
 
 app.get('/api/joins', (req, res) => {
@@ -928,9 +973,8 @@ app.get('/api/joins', (req, res) => {
   res.json({ joins: store.joins.slice(0, limit) });
 });
 
-app.delete('/api/joins', (_req, res) => {
-  store.joins = [];
-  scheduleSave();
+app.delete('/api/joins', async (_req, res) => {
+  try { await clearJoins(); } catch (e) { log.error(`clear joins failed: ${e.message}`); }
   io.emit('joinsCleared');
   res.json({ ok: true });
 });
@@ -940,18 +984,14 @@ app.get('/api/joins/export', (_req, res) => {
   res.type('application/json').send(JSON.stringify(store.joins, null, 2));
 });
 
-// ---------- http server + socket.io ----------
+// ---------- http + socket ----------
 const httpServer = createServer(app);
 const io = new Server(httpServer);
-
-// share the same session with Socket.IO's engine
 io.engine.use(sessionMw);
-
 io.use((socket, next) => {
   if (socket.request.session?.authed) return next();
   next(new Error('unauthorized'));
 });
-
 io.on('connection', (socket) => {
   socket.emit('initial', {
     accounts: store.accounts.map(accountView),
@@ -960,28 +1000,37 @@ io.on('connection', (socket) => {
   });
 });
 
+// ---------- boot ----------
+await initDb();
+await loadStore();
 httpServer.listen(PORT, () => log.info(`Dashboard: http://localhost:${PORT}`));
 
-// ---------- auto-restart ----------
+// auto-restart persisted accounts
 (async () => {
   for (const a of store.accounts) {
-    if (a.method === 'qr' && !a.token) {
-      log.info(`[${a.label}] skipping auto-login (QR account needs fresh scan)`);
-      continue;
-    }
+    if (a.method === 'qr' && !a.token) { log.info(`[${a.label}] skipping auto-login (QR needs scan)`); continue; }
     loginAccount(a).catch((e) => {
       log.error(`[${a.label}] auto-login failed: ${e.message}`);
-      io.emit('accountStatus', { id: a.id, status: 'error', error: e.message });
+      io.emit('accountStatus', { id: a._id, status: 'error', error: e.message });
     });
   }
 })();
 
+// ---------- self-ping every 5 minutes ----------
+setInterval(async () => {
+  try {
+    const res = await fetch(`${SELF_URL}/healthz`, { method: 'GET' });
+    log.info(`self-ping ${SELF_URL}/healthz -> ${res.status}`);
+  } catch (e) {
+    log.warn(`self-ping failed: ${e.message}`);
+  }
+}, 5 * 60 * 1000);
+
 // ---------- shutdown ----------
 process.on('SIGINT', async () => {
   log.info('Shutting down…');
-  if (saveTimer) { clearTimeout(saveTimer); saveTimer = null; }
-  persist();
   for (const c of clients.values()) { try { await c.destroy(); } catch {} }
+  try { await pool.end(); } catch {}
   process.exit(0);
 });
 process.on('unhandledRejection', (r) => log.error(`Unhandled: ${r?.message || r}`));
